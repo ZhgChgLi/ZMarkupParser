@@ -38,7 +38,7 @@ final class MarkupRenderProcessor: ParserProcessor {
             effectiveStyles: effectiveStyles,
             listLookup: listLookup
         )
-        return visitor.visit(markup: root)
+        return MarkupNSAttributedStringVisitor.removeInternalAttributes(visitor.visit(markup: root))
     }
 
     private func precomputeStyles(
