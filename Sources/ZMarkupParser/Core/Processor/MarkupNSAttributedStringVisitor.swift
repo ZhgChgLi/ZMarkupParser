@@ -6,6 +6,11 @@
 //
 
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 struct MarkupNSAttributedStringVisitor: MarkupVisitor {
 
@@ -40,6 +45,13 @@ struct MarkupNSAttributedStringVisitor: MarkupVisitor {
     
     func visit(_ markup: RootMarkup) -> Result {
         return reduceBreaklineInResultNSAttributedString(collectAttributedString(markup))
+    }
+
+    /// Strips attributes used only as render-time bookkeeping so they never leak to callers.
+    static func removeInternalAttributes(_ attributedString: NSAttributedString) -> NSAttributedString {
+        let mutableAttributedString = NSMutableAttributedString(attributedString: attributedString)
+        mutableAttributedString.removeAttribute(.listItemOwned, range: NSRange(location: 0, length: mutableAttributedString.length))
+        return mutableAttributedString
     }
     
     func visit(_ markup: BreakLineMarkup) -> Result {
@@ -138,12 +150,23 @@ struct MarkupNSAttributedStringVisitor: MarkupVisitor {
         // `insert(at: 0)` on the already-collected nested content. For deeply nested
         // lists the inner subtree can be many KB and `insert(at: 0)` shifts it on every
         // wrapping level — append-only avoids that O(L * depth) cost.
+        // Issue #94: a block element (e.g. `<p>`) at the very start of the item would emit its
+        // prefix breakline right after the bullet, pushing the bullet onto its own line.
+        attributedString.trimLeadingTagBoundaryBreaklinesForListItemContent()
+
         let bullet = makeString(in: markup, string: string, style: style)
         let result = NSMutableAttributedString(attributedString: bullet)
         result.beginEditing()
         result.append(attributedString)
+        // Issue #94: paragraphs after the bullet line (from `<p>`, `<br>`, text after a nested
+        // list, ...) must start at the item's content column instead of the left margin.
+        result.alignListItemContinuationParagraphs(
+            contentRange: NSRange(location: bullet.length, length: attributedString.length),
+            fallbackParagraphStyle: style?.paragraphStyle.getParagraphStyle()
+        )
         result.endEditing()
         result.markSuffixTagBoundaryBreakline()
+        result.addAttribute(.listItemOwned, value: true, range: NSRange(location: 0, length: result.length))
 
         return result
     }
@@ -153,7 +176,10 @@ struct MarkupNSAttributedStringVisitor: MarkupVisitor {
         let thisAttributedString = NSMutableAttributedString(attributedString: attributedString)
         thisAttributedString.markPrefixTagBoundaryBreakline()
         thisAttributedString.markSuffixTagBoundaryBreakline()
-        
+        // The whole nested list (including its boundary breaklines) belongs to the inner list
+        // items' layout; an enclosing list item must not re-indent it.
+        thisAttributedString.addAttribute(.listItemOwned, value: true, range: NSRange(location: 0, length: thisAttributedString.length))
+
         return thisAttributedString
     }
     
@@ -422,6 +448,9 @@ private class BreaklineTag: NSObject, BreaklinePlaceholder{
 
 private extension NSAttributedString.Key {
     static let breaklinePlaceholder: NSAttributedString.Key = .init("breaklinePlaceholder")
+    /// Marks characters already laid out by a (nested) list item or list, so an enclosing
+    /// list item leaves their paragraph style alone. Removed before returning the result.
+    static let listItemOwned: NSAttributedString.Key = .init("ZMarkupParser.listItemOwned")
 }
 
 private extension NSMutableAttributedString {
@@ -431,5 +460,83 @@ private extension NSMutableAttributedString {
     
     func markSuffixTagBoundaryBreakline() {
         self.append(NSAttributedString(string: MarkupNSAttributedStringVisitor.breakLineSymbol, attributes: [.breaklinePlaceholder: TagBoundarySuffix()]))
+    }
+}
+
+private extension NSMutableAttributedString {
+    /// Removes the tag-boundary breaklines (and whitespace-only text between them) that open a
+    /// list item's content, e.g. the `<p>` prefix in `<li><p>Text</p></li>`, so the content
+    /// starts on the bullet line like browsers render it.
+    ///
+    /// Left untouched when the content starts with a nested list (`<li><ul>...`), because each
+    /// nested item renders its own tab-aligned bullet and cannot share the outer bullet line,
+    /// and when it starts with an explicit `<br>`.
+    func trimLeadingTagBoundaryBreaklinesForListItemContent() {
+        let nsString = self.string as NSString
+        var end = 0
+        var sawTagBoundary = false
+        while end < nsString.length {
+            let placeholder = self.attribute(.breaklinePlaceholder, at: end, effectiveRange: nil)
+            if placeholder is TagBoundaryPrefix || placeholder is TagBoundarySuffix {
+                if self.attribute(.listItemOwned, at: end, effectiveRange: nil) != nil {
+                    // The boundary of a nested list.
+                    return
+                }
+                sawTagBoundary = true
+                end += 1
+            } else if placeholder == nil,
+                      self.attribute(.attachment, at: end, effectiveRange: nil) == nil,
+                      let scalar = UnicodeScalar(nsString.character(at: end)),
+                      CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                end += 1
+            } else {
+                break
+            }
+        }
+
+        guard sawTagBoundary, end > 0 else { return }
+        if end < nsString.length, self.attribute(.listItemOwned, at: end, effectiveRange: nil) != nil {
+            return
+        }
+        self.deleteCharacters(in: NSRange(location: 0, length: end))
+    }
+
+    /// Gives every paragraph after the bullet line in `contentRange` a first-line indent equal
+    /// to its head indent, so it lines up with the list item's text. Characters owned by a nested
+    /// list are skipped (they carry their own indentation), as are breakline placeholders, and an
+    /// explicit non-zero `firstLineHeadIndent` is respected.
+    func alignListItemContinuationParagraphs(contentRange: NSRange, fallbackParagraphStyle: NSParagraphStyle?) {
+        guard contentRange.length > 0 else { return }
+        let nsString = self.string as NSString
+        // The bullet line runs from the bullet to the first paragraph separator in the content.
+        let bulletParagraph = nsString.paragraphRange(for: NSRange(location: contentRange.location, length: 0))
+        let continuationStart = NSMaxRange(bulletParagraph)
+        let contentEnd = NSMaxRange(contentRange)
+        guard continuationStart < contentEnd else { return }
+
+        let continuationRange = NSRange(location: continuationStart, length: contentEnd - continuationStart)
+        // `enumerateAttribute` coalesces runs with an equal value, so a nested list is skipped
+        // as a single run and rendering stays linear for deeply nested lists (issue #89).
+        var targets: [NSRange] = []
+        self.enumerateAttribute(.listItemOwned, in: continuationRange, options: []) { owned, ownedRange, _ in
+            guard owned == nil else { return }
+            self.enumerateAttribute(.breaklinePlaceholder, in: ownedRange, options: []) { placeholder, range, _ in
+                if placeholder == nil {
+                    targets.append(range)
+                }
+            }
+        }
+
+        for target in targets {
+            self.enumerateAttribute(.paragraphStyle, in: target, options: []) { value, range, _ in
+                guard let base = (value as? NSParagraphStyle) ?? fallbackParagraphStyle,
+                      base.firstLineHeadIndent == 0, base.headIndent > 0,
+                      let paragraphStyle = base.mutableCopy() as? NSMutableParagraphStyle else {
+                    return
+                }
+                paragraphStyle.firstLineHeadIndent = paragraphStyle.headIndent
+                self.addAttribute(.paragraphStyle, value: paragraphStyle, range: range)
+            }
+        }
     }
 }
